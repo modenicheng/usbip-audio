@@ -155,6 +155,8 @@ fn control_and_isochronous_transfers() {
         assert_eq!(played[0].1.len(), 8 * 12);
         assert_eq!(played[0].1[1], 1 << 8);
     }
+    let handle = server.stats_handle();
+    assert_eq!(handle.snapshot(), server.stats());
     let stats = server.stats();
     assert_eq!(stats.playback.transfers, 1, "counted per stream, on completion");
     assert_eq!(stats.capture.transfers, 0);

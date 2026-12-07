@@ -109,6 +109,12 @@ impl Server {
         self.stats.snapshot()
     }
 
+    /// A handle that samples [`Server::stats`] after the server, or the thread that owns it, is gone: for a
+    /// control thread that polls the transport while the server runs.
+    pub fn stats_handle(&self) -> StatsHandle {
+        StatsHandle(self.stats.clone())
+    }
+
     /// Exports `device` as `busid` (at most 31 bytes, e.g. `1-1`), replacing (and unplugging) a device
     /// exported as `busid` before.
     pub fn add(&self, busid: &str, device: Arc<dyn UsbDevice>) {
@@ -436,6 +442,17 @@ impl Stats {
             write_1ms: self.write_1ms.load(Ordering::Relaxed),
             max_write_ns: self.max_write_ns.load(Ordering::Relaxed),
         }
+    }
+}
+
+/// Samples a running server's transport counters: see [`Server::stats_handle`]. Clones sample the same server.
+#[derive(Clone, Default)]
+pub struct StatsHandle(Arc<Stats>);
+
+impl StatsHandle {
+    /// See [`Server::stats`].
+    pub fn snapshot(&self) -> StatsSnapshot {
+        self.0.snapshot()
     }
 }
 

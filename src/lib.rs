@@ -27,4 +27,4 @@ pub mod usbip_exe;
 
 pub use clock::{Clock, MonotonicClock};
 pub use device::{IsoBuffers, IsoEndpoint, IsoTiming, Notifier, Setup, Speed, UsbDevice, EPIPE};
-pub use server::{Server, StatsSnapshot, StreamStats};
+pub use server::{Server, StatsHandle, StatsSnapshot, StreamStats};
