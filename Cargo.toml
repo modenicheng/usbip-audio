@@ -10,7 +10,7 @@ repository = "https://github.com/network-audio/usbip-audio"
 [dependencies]
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Media"] }
+windows-sys = { version = "0.59", features = ["Win32_Media", "Win32_System_Threading"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows = { version = "0.58", features = [

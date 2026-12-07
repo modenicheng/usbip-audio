@@ -3,6 +3,7 @@
 
 use crate::clock::Clock;
 use crate::device::{IsoTiming, Notifier, Setup, UsbDevice, EPIPE};
+use crate::scheduling::{AudioThread, TimerResolution};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -44,6 +45,8 @@ pub struct Server {
     listener: Option<thread::JoinHandle<()>>,
     port: u16,
     next_devnum: AtomicU32,
+    /// One 1 ms timer-resolution request for this server's lifetime.
+    _timer: TimerResolution,
 }
 
 impl Server {
@@ -53,11 +56,9 @@ impl Server {
         let port = listener.local_addr()?.port();
         let devices: Devices = Default::default();
         let stop = Arc::new(AtomicBool::new(false));
-        #[cfg(windows)]
-        // sleeps wake up within a millisecond, not a 15.6 ms scheduler tick
-        unsafe {
-            windows_sys::Win32::Media::timeBeginPeriod(1);
-        }
+        // Scheduler wake granularity; released when this server drops, including
+        // the early return below when the listener thread cannot start.
+        let timer = TimerResolution::begin();
         let (worker_devices, worker_stop) = (devices.clone(), stop.clone());
         let worker = thread::Builder::new().name("usbip-listener".into()).spawn(move || {
             while !worker_stop.load(Ordering::Acquire) {
@@ -68,6 +69,8 @@ impl Server {
                         }
                         let (devices, stop, clock) = (worker_devices.clone(), worker_stop.clone(), clock.clone());
                         let _ = thread::Builder::new().name("usbip-client".into()).spawn(move || {
+                            // The URB reader must wake and submit promptly too.
+                            let _audio = AudioThread::enter();
                             if let Err(error) = serve_client(stream, &devices, &stop, &clock) {
                                 if !matches!(
                                     error.kind(),
@@ -87,7 +90,7 @@ impl Server {
                 }
             }
         })?;
-        Ok(Self { devices, stop, listener: Some(worker), port, next_devnum: AtomicU32::new(1) })
+        Ok(Self { devices, stop, listener: Some(worker), port, next_devnum: AtomicU32::new(1), _timer: timer })
     }
 
     pub fn port(&self) -> u16 {
@@ -123,10 +126,6 @@ impl Drop for Server {
         }
         for exported in self.devices.write().unwrap().values() {
             exported.active.store(false, Ordering::Release);
-        }
-        #[cfg(windows)]
-        unsafe {
-            windows_sys::Win32::Media::timeEndPeriod(1);
         }
     }
 }
@@ -344,7 +343,11 @@ fn serve_imported(
     });
     let completer = {
         let (connection, device, clock) = (connection.clone(), device.clone(), clock.clone());
-        thread::Builder::new().name("usbip-iso".into()).spawn(move || complete_iso(&connection, &*device, &*clock))?
+        thread::Builder::new().name("usbip-iso".into()).spawn(move || {
+            // The completion thread is the one that must not wake late.
+            let _audio = AudioThread::enter();
+            complete_iso(&connection, &*device, &*clock)
+        })?
     };
     let interrupter = {
         let (connection, device) = (connection.clone(), device.clone());

@@ -19,6 +19,7 @@
 
 mod clock;
 mod device;
+mod scheduling;
 mod server;
 pub mod uac1;
 pub mod uac2;
