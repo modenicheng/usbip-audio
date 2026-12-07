@@ -691,8 +691,8 @@ fn serve_imported(
     notifiers.iter().for_each(Notifier::notify);
     let _ = completer.join();
     let _ = interrupter.join();
-    // The reader stopped: close the connection, which wakes the writer out of a blocked write, and let it
-    // drain what was queued before it returns.
+    // The reader stopped: closing the connection wakes the writer out of a blocked write (dropping what it
+    // had not written yet) and stops it, so the join below cannot hang.
     connection.close();
     let _ = writer.join();
     let _ = stream.shutdown(std::net::Shutdown::Both);
