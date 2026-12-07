@@ -59,6 +59,19 @@ pub struct IsoTiming {
     pub packet_ns: u64,
 }
 
+/// Buffers the server offers a device, so that completing a transfer needs no allocation: the device reuses
+/// them across transfers, and the server across a connection.
+#[derive(Default)]
+pub struct IsoBuffers {
+    /// Scratch samples: [`UsbDevice::iso_in`] may fill them and [`UsbDevice::iso_out`] stage the samples
+    /// Windows sent, instead of allocating.
+    pub samples: Vec<i32>,
+    /// Each packet's length: [`UsbDevice::iso_in`] clears it, then pushes one length per packet.
+    pub lengths: Vec<usize>,
+    /// Scratch bytes, for devices that stage the packets of an OUT transfer as one buffer.
+    pub bytes: Vec<u8>,
+}
+
 /// Wakes the [`Server`](crate::Server) when a device may have an interrupt transfer to complete: see
 /// [`UsbDevice::interrupt_endpoint`]. Clones notify the same server.
 #[derive(Clone, Default)]
@@ -96,11 +109,12 @@ pub trait UsbDevice: Send + Sync {
     /// The isochronous endpoint with this address (number, with bit 7 set for IN), if there is one.
     fn iso_endpoint(&self, address: u8) -> Option<IsoEndpoint>;
     /// Data Windows sent to an OUT endpoint, one slice per packet. Called when the transfer arrives, which is
-    /// ahead of the time it covers.
-    fn iso_out(&self, address: u8, timing: IsoTiming, packets: &[&[u8]]);
+    /// ahead of the time it covers. `buffers` are reused across transfers: don't keep them.
+    fn iso_out(&self, address: u8, timing: IsoTiming, packets: &[&[u8]], buffers: &mut IsoBuffers);
     /// Fills the packets of an IN transfer, at the end of the time it covers: appends each packet's data
-    /// (at most `capacity[i]` bytes) to `data`, returns each packet's length.
-    fn iso_in(&self, address: u8, timing: IsoTiming, capacity: &[usize], data: &mut Vec<u8>) -> Vec<usize>;
+    /// (at most `capacity[i]` bytes) to `data`, and pushes each packet's length to `buffers.lengths` (cleared
+    /// first), one per packet.
+    fn iso_in(&self, address: u8, timing: IsoTiming, capacity: &[usize], data: &mut Vec<u8>, buffers: &mut IsoBuffers);
     /// The interrupt IN endpoint with this address, if there is one: what notifies the server when
     /// [`UsbDevice::interrupt_in`] may have data for it. Its transfers wait until then, in the order Windows
     /// submitted them.

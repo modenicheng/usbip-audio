@@ -1,7 +1,7 @@
 //! A full-speed USB Audio Class 1.0 speaker (44.1 kHz, stereo, 16-bit), which Windows binds to
 //! `usbaudio.sys`, with Feature Unit mute and volume (master and per channel) controls.
 
-use crate::device::{IsoEndpoint, IsoTiming, Setup, Speed, UsbDevice, EPIPE};
+use crate::device::{IsoBuffers, IsoEndpoint, IsoTiming, Setup, Speed, UsbDevice, EPIPE};
 use std::sync::Mutex;
 
 const FRAME_NS: u64 = 1_000_000;
@@ -299,20 +299,31 @@ impl<S: Uac1SpeakerStreams> UsbDevice for Uac1Speaker<S> {
         (address == SPEAKER_EP).then_some(IsoEndpoint { packet_ns: FRAME_NS })
     }
 
-    fn iso_out(&self, address: u8, _timing: IsoTiming, packets: &[&[u8]]) {
+    fn iso_out(&self, address: u8, _timing: IsoTiming, packets: &[&[u8]], buffers: &mut IsoBuffers) {
         if address != SPEAKER_EP {
             return;
         }
         // usbip-win2 can handle SET_INTERFACE itself: a transfer is evidence of the streaming alternate setting
         self.state.lock().unwrap().alternate = 1;
-        let pcm = packets.concat();
-        if !pcm.is_empty() {
-            self.streams.pcm(&pcm);
+        buffers.bytes.clear();
+        for packet in packets {
+            buffers.bytes.extend_from_slice(packet);
+        }
+        if !buffers.bytes.is_empty() {
+            self.streams.pcm(&buffers.bytes);
         }
     }
 
-    fn iso_in(&self, _address: u8, _timing: IsoTiming, capacity: &[usize], _data: &mut Vec<u8>) -> Vec<usize> {
-        vec![0; capacity.len()]
+    fn iso_in(
+        &self,
+        _address: u8,
+        _timing: IsoTiming,
+        capacity: &[usize],
+        _data: &mut Vec<u8>,
+        buffers: &mut IsoBuffers,
+    ) {
+        buffers.lengths.clear();
+        buffers.lengths.resize(capacity.len(), 0);
     }
 }
 
@@ -391,7 +402,7 @@ mod tests {
     fn pcm_is_forwarded_packed() {
         let device = speaker();
         let timing = IsoTiming { start_ns: 0, packet_ns: FRAME_NS };
-        device.iso_out(SPEAKER_EP, timing, &[&[1, 2], &[3, 4, 5, 6]]);
+        device.iso_out(SPEAKER_EP, timing, &[&[1, 2], &[3, 4, 5, 6]], &mut IsoBuffers::default());
         assert_eq!(*device.streams().pcm.lock().unwrap(), vec![1, 2, 3, 4, 5, 6]);
     }
 }

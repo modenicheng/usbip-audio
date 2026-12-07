@@ -2,7 +2,7 @@
 //! <https://www.kernel.org/doc/html/latest/usb/usbip_protocol.html>.
 
 use crate::clock::Clock;
-use crate::device::{IsoTiming, Notifier, Setup, UsbDevice, EPIPE};
+use crate::device::{IsoBuffers, IsoTiming, Notifier, Setup, UsbDevice, EPIPE};
 use crate::scheduling::{AudioThread, TimerResolution};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
@@ -303,13 +303,44 @@ struct InterruptUrb {
     notifier: Notifier,
 }
 
-#[derive(Default)]
+/// How many completed transfers' buffers a connection keeps ready to reuse.
+const SPARE_URBS: usize = 16;
+
 struct Pending {
     due: BinaryHeap<Reverse<(u64, u32)>>,
     urbs: HashMap<u32, PendingUrb>,
     /// in the order they were submitted
     interrupts: VecDeque<InterruptUrb>,
     closed: bool,
+    /// the descriptors and lengths of completed transfers, for the next ones to reuse: submitting and
+    /// completing an isochronous transfer allocates only while this is empty
+    spare_descriptors: Vec<Vec<[u8; 16]>>,
+    spare_out_lengths: Vec<Vec<usize>>,
+}
+
+impl Default for Pending {
+    fn default() -> Self {
+        Self {
+            due: BinaryHeap::new(),
+            urbs: HashMap::new(),
+            interrupts: VecDeque::new(),
+            closed: false,
+            spare_descriptors: (0..SPARE_URBS).map(|_| Vec::with_capacity(64)).collect(),
+            spare_out_lengths: (0..SPARE_URBS).map(|_| Vec::with_capacity(64)).collect(),
+        }
+    }
+}
+
+impl Pending {
+    /// Keeps a completed transfer's buffers for the next one to reuse.
+    fn recycle(&mut self, descriptors: Vec<[u8; 16]>, out_lengths: Vec<usize>) {
+        if self.spare_descriptors.len() < 2 * SPARE_URBS {
+            self.spare_descriptors.push(descriptors);
+        }
+        if self.spare_out_lengths.len() < 2 * SPARE_URBS {
+            self.spare_out_lengths.push(out_lengths);
+        }
+    }
 }
 
 /// How punctually isochronous transfers completed, and how long replying to Windows took.
@@ -457,12 +488,17 @@ impl Connection {
     }
 }
 
-fn ret_submit(seq: u32, status: i32, actual: usize, start_frame: u32, packets: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(48);
+/// Appends a `RET_SUBMIT` reply header (48 bytes).
+fn put_ret_submit(out: &mut Vec<u8>, seq: u32, status: i32, actual: usize, start_frame: u32, packets: u32) {
     for value in [RET_SUBMIT, seq, 0, 0, 0, status as u32, actual as u32, start_frame, packets, 0] {
-        put_u32(&mut out, value);
+        put_u32(out, value);
     }
     out.extend_from_slice(&[0; 8]);
+}
+
+fn ret_submit(seq: u32, status: i32, actual: usize, start_frame: u32, packets: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48);
+    put_ret_submit(&mut out, seq, status, actual, start_frame, packets);
     out
 }
 
@@ -531,6 +567,10 @@ fn read_urbs(
     clock: &dyn Clock,
 ) -> io::Result<()> {
     let mut next_due: HashMap<u8, Option<u64>> = HashMap::new();
+    // reused by every transfer, so streaming allocates neither here nor on the completion thread
+    let mut payload = Vec::new();
+    let mut iso = Vec::new();
+    let mut buffers = IsoBuffers::default();
     loop {
         let mut header = [0; 48];
         read_exact_active(stream, &mut header, stop, Some(active))?;
@@ -547,9 +587,11 @@ fn read_urbs(
                 if length > MAX_TRANSFER || iso_packets > MAX_ISO_PACKETS || direction > 1 || ep > 15 {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized USB/IP transfer"));
                 }
-                let mut payload = vec![0; if direction == 0 { length } else { 0 }];
+                payload.clear();
+                payload.resize(if direction == 0 { length } else { 0 }, 0);
                 read_exact_active(stream, &mut payload, stop, Some(active))?;
-                let mut iso = vec![0; iso_packets * 16];
+                iso.clear();
+                iso.resize(iso_packets * 16, 0);
                 read_exact_active(stream, &mut iso, stop, Some(active))?;
                 let address = ep as u8 | ((direction as u8) << 7);
 
@@ -585,26 +627,41 @@ fn read_urbs(
                     connection.send(&ret_submit(seq, EPIPE, 0, start_frame, packets))?;
                     continue;
                 };
-                let descriptors: Vec<[u8; 16]> = iso.as_chunks::<16>().0.to_vec();
                 let timing =
                     schedule(next_due.entry(address).or_default(), clock.now_ns(), packets, endpoint.packet_ns);
-                let mut out_lengths = vec![];
+                let descriptors = iso.as_chunks::<16>().0;
                 if direction == 0 {
-                    let slices: Vec<&[u8]> = descriptors
-                        .iter()
-                        .map(|d| {
-                            let offset = (be32(&d[0..4]) as usize).min(payload.len());
-                            let len = (be32(&d[4..8]) as usize).min(payload.len() - offset);
-                            &payload[offset..offset + len]
-                        })
-                        .collect();
-                    out_lengths = slices.iter().map(|s| s.len()).collect();
-                    device.iso_out(address, timing, &slices);
+                    // typical transfers have a handful of packets: keep their slices on the stack
+                    const INLINE_PACKETS: usize = 32;
+                    if descriptors.len() <= INLINE_PACKETS {
+                        let mut slices: [&[u8]; INLINE_PACKETS] = [&[]; INLINE_PACKETS];
+                        for (slice, descriptor) in slices.iter_mut().zip(descriptors) {
+                            *slice = packet_bytes(descriptor, &payload);
+                        }
+                        device.iso_out(address, timing, &slices[..descriptors.len()], &mut buffers);
+                    } else {
+                        let slices: Vec<&[u8]> =
+                            descriptors.iter().map(|descriptor| packet_bytes(descriptor, &payload)).collect();
+                        device.iso_out(address, timing, &slices, &mut buffers);
+                    }
                 }
                 let due = timing.start_ns + iso_packets as u64 * timing.packet_ns;
                 let mut pending = connection.pending.lock().unwrap();
+                let mut descriptors_kept = pending.spare_descriptors.pop().unwrap_or_default();
+                descriptors_kept.clear();
+                descriptors_kept.extend_from_slice(descriptors);
+                // kept even for IN transfers, which don't use it: the buffers stay with capacity, so the pool
+                // never hands out an empty one
+                let mut out_lengths = pending.spare_out_lengths.pop().unwrap_or_default();
+                out_lengths.clear();
+                if direction == 0 {
+                    out_lengths.extend(descriptors.iter().map(|descriptor| packet_bytes(descriptor, &payload).len()));
+                }
                 pending.due.push(Reverse((due, seq)));
-                pending.urbs.insert(seq, PendingUrb { address, timing, start_frame, descriptors, out_lengths });
+                pending.urbs.insert(
+                    seq,
+                    PendingUrb { address, timing, start_frame, descriptors: descriptors_kept, out_lengths },
+                );
                 connection.changed.notify_all();
             }
             CMD_UNLINK => {
@@ -631,6 +688,13 @@ fn read_urbs(
     }
 }
 
+/// The bytes of a packet of an OUT transfer, within its payload.
+fn packet_bytes<'a>(descriptor: &[u8; 16], payload: &'a [u8]) -> &'a [u8] {
+    let offset = (be32(&descriptor[0..4]) as usize).min(payload.len());
+    let length = (be32(&descriptor[4..8]) as usize).min(payload.len() - offset);
+    &payload[offset..offset + length]
+}
+
 fn log_failure(what: &str) {
     if URB_ERRORS_LOGGED.fetch_add(1, Ordering::Relaxed) < 50 {
         eprintln!("USB/IP: refused {what}");
@@ -640,6 +704,11 @@ fn log_failure(what: &str) {
 /// Completes isochronous transfers at the end of the time they cover.
 fn complete_iso(connection: &Connection, device: &dyn UsbDevice, clock: &dyn Clock, stats: &Stats) {
     let mut pending = connection.pending.lock().unwrap();
+    // reused across completions, so the completion thread doesn't allocate
+    let mut data = Vec::new();
+    let mut reply = Vec::new();
+    let mut capacity = Vec::new();
+    let mut buffers = IsoBuffers::default();
     loop {
         if pending.closed {
             return;
@@ -662,19 +731,22 @@ fn complete_iso(connection: &Connection, device: &dyn UsbDevice, clock: &dyn Clo
         drop(pending);
         stats.completed(urb.address, late, queued);
 
-        let mut data = vec![];
-        let lengths = if urb.address & 0x80 != 0 {
-            let capacity: Vec<usize> = urb.descriptors.iter().map(|d| be32(&d[4..8]) as usize).collect();
-            let mut lengths = device.iso_in(urb.address, urb.timing, &capacity, &mut data);
-            lengths.resize(capacity.len(), 0);
-            lengths
+        data.clear();
+        let lengths: &[usize] = if urb.address & 0x80 != 0 {
+            capacity.clear();
+            capacity.extend(urb.descriptors.iter().map(|descriptor| be32(&descriptor[4..8]) as usize));
+            device.iso_in(urb.address, urb.timing, &capacity, &mut data, &mut buffers);
+            // a device that returned fewer lengths than packets would desynchronise the client
+            buffers.lengths.resize(capacity.len(), 0);
+            &buffers.lengths
         } else {
-            urb.out_lengths
+            &urb.out_lengths
         };
-        let mut reply = ret_submit(seq, 0, lengths.iter().sum(), urb.start_frame, urb.descriptors.len() as u32);
+        reply.clear();
+        put_ret_submit(&mut reply, seq, 0, lengths.iter().sum(), urb.start_frame, urb.descriptors.len() as u32);
         // IN data is sent packed; the client moves each packet to its offset
         reply.extend_from_slice(&data);
-        for (descriptor, &length) in urb.descriptors.iter().zip(&lengths) {
+        for (descriptor, &length) in urb.descriptors.iter().zip(lengths) {
             reply.extend_from_slice(&descriptor[0..8]);
             put_u32(&mut reply, length as u32);
             put_u32(&mut reply, 0);
@@ -686,6 +758,7 @@ fn complete_iso(connection: &Connection, device: &dyn UsbDevice, clock: &dyn Clo
             return;
         }
         pending = connection.pending.lock().unwrap();
+        pending.recycle(urb.descriptors, urb.out_lengths);
     }
 }
 

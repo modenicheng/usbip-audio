@@ -12,7 +12,7 @@
 //! nothing is sending the audio it records. Changes reach Windows through the AudioControl interface's interrupt
 //! endpoint.
 
-use crate::device::{IsoEndpoint, IsoTiming, Notifier, Setup, Speed, UsbDevice, EPIPE};
+use crate::device::{IsoBuffers, IsoEndpoint, IsoTiming, Notifier, Setup, Speed, UsbDevice, EPIPE};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -439,13 +439,15 @@ impl<S: Uac2Streams> UsbDevice for Uac2Device<S> {
         Some(vec![0x00, 0x01, 0x00, CONNECTOR_CONTROL, 0x00, CAPTURE_INPUT_TERMINAL])
     }
 
-    fn iso_out(&self, address: u8, timing: IsoTiming, packets: &[&[u8]]) {
+    fn iso_out(&self, address: u8, timing: IsoTiming, packets: &[&[u8]], buffers: &mut IsoBuffers) {
         if address != PLAYBACK_EP {
             return;
         }
         let channels = self.config.playback_channels as usize;
         let (min, max) = (self.config.min_frames_per_microframe(), self.config.max_frames_per_microframe());
-        let mut samples = Vec::with_capacity(packets.len() * max * channels);
+        let samples = &mut buffers.samples;
+        samples.clear();
+        samples.reserve(packets.len() * max * channels);
         for packet in packets {
             // a short packet is padded with silence, so positions stay continuous
             let (whole, _) = packet.as_chunks::<SUBSLOT_BYTES>();
@@ -466,34 +468,35 @@ impl<S: Uac2Streams> UsbDevice for Uac2Device<S> {
             state.playback_end = Some((end_ns, start + (samples.len() / channels) as u64));
             start
         };
-        self.streams.playback(start, &samples);
+        self.streams.playback(start, samples.as_slice());
     }
 
-    fn iso_in(&self, address: u8, timing: IsoTiming, capacity: &[usize], data: &mut Vec<u8>) -> Vec<usize> {
+    fn iso_in(&self, address: u8, timing: IsoTiming, capacity: &[usize], data: &mut Vec<u8>, buffers: &mut IsoBuffers) {
+        let IsoBuffers { samples, lengths, .. } = buffers;
+        lengths.clear();
         if address != CAPTURE_EP {
-            return vec![0; capacity.len()];
+            lengths.resize(capacity.len(), 0);
+            return;
         }
         let channels = self.config.capture_channels as usize;
         let rate = self.config.sample_rate;
         let start = frame_at(timing.start_ns, rate);
-        let frames: Vec<usize> = microframe_frames(timing.start_ns, capacity.len(), rate).collect();
-        let mut samples = vec![0i32; frames.iter().sum::<usize>() * channels];
-        self.streams.capture(start, &mut samples);
-        let mut packets = samples.as_slice();
-        capacity
-            .iter()
-            .zip(frames)
-            .map(|(&capacity, frames)| {
-                let (packet, rest) = packets.split_at(frames * channels);
-                packets = rest;
-                let len = (frames * channels * SUBSLOT_BYTES)
-                    .min(capacity / (channels * SUBSLOT_BYTES) * channels * SUBSLOT_BYTES);
-                for sample in &packet[..len / SUBSLOT_BYTES] {
-                    data.extend_from_slice(&sample.to_le_bytes());
-                }
-                len
-            })
-            .collect()
+        let total: usize = microframe_frames(timing.start_ns, capacity.len(), rate).sum();
+        samples.clear();
+        samples.resize(total * channels, 0);
+        self.streams.capture(start, samples.as_mut_slice());
+        let mut rest = samples.as_slice();
+        let frames = microframe_frames(timing.start_ns, capacity.len(), rate);
+        for (&capacity, frames) in capacity.iter().zip(frames) {
+            let (packet, tail) = rest.split_at(frames * channels);
+            rest = tail;
+            let len = (frames * channels * SUBSLOT_BYTES)
+                .min(capacity / (channels * SUBSLOT_BYTES) * channels * SUBSLOT_BYTES);
+            for sample in &packet[..len / SUBSLOT_BYTES] {
+                data.extend_from_slice(&sample.to_le_bytes());
+            }
+            lengths.push(len);
+        }
     }
 }
 
@@ -634,7 +637,7 @@ mod tests {
         let packet: Vec<u8> = (0..12i32).flat_map(|s| s.to_le_bytes()).collect();
         let short = &packet[..16]; // 2 of 6 frames
         let timing = IsoTiming { start_ns: 1_000_000, packet_ns: MICROFRAME_NS };
-        device.iso_out(PLAYBACK_EP, timing, &[&packet, short]);
+        device.iso_out(PLAYBACK_EP, timing, &[&packet, short], &mut IsoBuffers::default());
         let played = device.streams().played.lock().unwrap();
         assert_eq!(played[0].0, 48, "1 ms in");
         assert_eq!(played[0].1.len(), 24);
@@ -647,8 +650,9 @@ mod tests {
         let device = Uac2Device::new(config(0, 2), Recorder::default()).unwrap();
         let timing = IsoTiming { start_ns: 0, packet_ns: MICROFRAME_NS };
         let mut data = vec![];
-        let lengths = device.iso_in(CAPTURE_EP, timing, &[48, 20, 1000], &mut data);
-        assert_eq!(lengths, vec![48, 16, 48]);
+        let mut buffers = IsoBuffers::default();
+        device.iso_in(CAPTURE_EP, timing, &[48, 20, 1000], &mut data, &mut buffers);
+        assert_eq!(buffers.lengths, vec![48, 16, 48]);
         assert_eq!(data.len(), 112);
         let second_packet_first = i32::from_le_bytes(data[48..52].try_into().unwrap());
         assert_eq!(second_packet_first, 12 << 8, "positions continue across packets");
@@ -675,8 +679,9 @@ mod tests {
         // 10 ms: 80 microframes, 441 frames
         let timing = IsoTiming { start_ns: 3 * MICROFRAME_NS, packet_ns: MICROFRAME_NS };
         let mut data = vec![];
-        let lengths = device.iso_in(CAPTURE_EP, timing, &[1000; 80], &mut data);
-        let frames: Vec<usize> = lengths.iter().map(|l| l / 8).collect();
+        let mut buffers = IsoBuffers::default();
+        device.iso_in(CAPTURE_EP, timing, &[1000; 80], &mut data, &mut buffers);
+        let frames: Vec<usize> = buffers.lengths.iter().map(|l| l / 8).collect();
         assert!(frames.iter().all(|&f| f == 5 || f == 6), "{frames:?}");
         assert_eq!(frames.iter().sum::<usize>(), 441);
         assert_eq!(data.len(), 441 * 8);
@@ -704,10 +709,11 @@ mod tests {
         // Windows' own pattern of 6 and 5: a frame ahead of the clock's after the first microframe
         let (a, b) = (frames(6, 0), frames(5, 12));
         let first = IsoTiming { start_ns: 0, packet_ns: MICROFRAME_NS };
-        device.iso_out(PLAYBACK_EP, first, &[&a, &b]);
+        let mut buffers = IsoBuffers::default();
+        device.iso_out(PLAYBACK_EP, first, &[&a, &b], &mut buffers);
         let (c, d) = (frames(6, 22), frames(5, 34));
         let second = IsoTiming { start_ns: 2 * MICROFRAME_NS, packet_ns: MICROFRAME_NS };
-        device.iso_out(PLAYBACK_EP, second, &[&c, &d]);
+        device.iso_out(PLAYBACK_EP, second, &[&c, &d], &mut buffers);
         let played = device.streams().played.lock().unwrap();
         assert_eq!(played[0].0, 0);
         assert_eq!(played[0].1.len(), 22, "11 frames, unpadded");
@@ -716,7 +722,7 @@ mod tests {
         // after a gap (not continuing the last transfer): by the clock again
         let later = IsoTiming { start_ns: 100 * MICROFRAME_NS, packet_ns: MICROFRAME_NS };
         drop(played);
-        device.iso_out(PLAYBACK_EP, later, &[&c]);
+        device.iso_out(PLAYBACK_EP, later, &[&c], &mut buffers);
         assert_eq!(device.streams().played.lock().unwrap()[2].0, frame_at(later.start_ns, 44100));
     }
 
@@ -725,9 +731,10 @@ mod tests {
         let device = device(2, 0, 44100);
         let six: Vec<u8> = (0..12i32).flat_map(|s| s.to_le_bytes()).collect();
         // always 6 frames: runs ahead of the clock (5.5125 a microframe on average)
+        let mut buffers = IsoBuffers::default();
         for i in 0..8u64 {
             let timing = IsoTiming { start_ns: i * MICROFRAME_NS, packet_ns: MICROFRAME_NS };
-            device.iso_out(PLAYBACK_EP, timing, &[&six]);
+            device.iso_out(PLAYBACK_EP, timing, &[&six], &mut buffers);
         }
         let played = device.streams().played.lock().unwrap();
         for (i, (frame, _)) in played.iter().enumerate() {
