@@ -363,6 +363,8 @@ struct Stats {
     /// replies whose write took longer than 1 ms: the client is not keeping up
     write_1ms: AtomicU64,
     max_write_ns: AtomicU64,
+    /// most bytes queued for the writer at once
+    max_outbox_bytes: AtomicU64,
 }
 
 /// The completion counters of one stream.
@@ -424,7 +426,7 @@ impl Stats {
         }
     }
 
-    /// Writing a reply took `elapsed`.
+    /// Writing a reply took `elapsed` on the writer thread.
     fn wrote(&self, elapsed: Duration) {
         let ns = elapsed.as_nanos() as u64;
         self.writes.fetch_add(1, Ordering::Relaxed);
@@ -441,6 +443,7 @@ impl Stats {
             writes: self.writes.load(Ordering::Relaxed),
             write_1ms: self.write_1ms.load(Ordering::Relaxed),
             max_write_ns: self.max_write_ns.load(Ordering::Relaxed),
+            max_outbox_bytes: self.max_outbox_bytes.load(Ordering::Relaxed),
         }
     }
 }
@@ -488,10 +491,62 @@ pub struct StatsSnapshot {
     pub write_1ms: u64,
     /// the longest reply write took
     pub max_write_ns: u64,
+    /// the most bytes queued for the writer at once: a client that stopped reading shows up here
+    pub max_outbox_bytes: u64,
+}
+
+/// The most replies waiting for the writer, and the most bytes they may hold: a client that stopped reading
+/// must not make the completion thread wait. Past either, the connection is closed instead.
+const MAX_QUEUED_REPLIES: usize = 256;
+const MAX_QUEUED_BYTES: usize = 256 * 1024;
+/// Buffers the writer returns for the completion thread to fill, so sending allocates neither.
+const MAX_SPARE_REPLIES: usize = 8;
+
+/// Replies waiting for the writer thread, and the buffers it has written.
+struct Outbox {
+    queue: VecDeque<Vec<u8>>,
+    bytes: usize,
+    spare: Vec<Vec<u8>>,
+    /// the connection is closing, or the client stopped reading: write what is queued, then stop
+    stop: bool,
+}
+
+impl Default for Outbox {
+    fn default() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            bytes: 0,
+            // room for the usual replies (a few hundred bytes each) from the first transfer on
+            spare: (0..MAX_SPARE_REPLIES).map(|_| Vec::with_capacity(1024)).collect(),
+            stop: false,
+        }
+    }
+}
+
+impl Outbox {
+    /// Queues a copy of `reply`, or fails when the queue is full: the client stopped reading, and the
+    /// completion thread must not wait for it.
+    fn push(&mut self, reply: &[u8]) -> Result<(), ()> {
+        let length = reply.len();
+        if self.queue.len() >= MAX_QUEUED_REPLIES || self.bytes + length > MAX_QUEUED_BYTES {
+            return Err(());
+        }
+        self.bytes += length;
+        let mut queued = self.spare.pop().unwrap_or_default();
+        queued.clear();
+        queued.extend_from_slice(reply);
+        self.queue.push_back(queued);
+        Ok(())
+    }
 }
 
 struct Connection {
-    writer: Mutex<TcpStream>,
+    stats: Arc<Stats>,
+    outbox: Mutex<Outbox>,
+    /// a reply was queued, or the outbox is stopping
+    queued: Condvar,
+    /// a clone of the socket, to wake the reader and the writer when another thread closes the connection
+    shutdown: TcpStream,
     pending: Mutex<Pending>,
     /// isochronous transfers submitted or unlinked, or the connection closed
     changed: Condvar,
@@ -500,8 +555,63 @@ struct Connection {
 }
 
 impl Connection {
-    fn send(&self, bytes: &[u8]) -> io::Result<()> {
-        self.writer.lock().unwrap().write_all(bytes)
+    /// Queues `reply` for the writer thread: this neither writes nor waits for the client, and costs one copy
+    /// of the reply.
+    fn send(&self, reply: &[u8]) -> io::Result<()> {
+        let queued = {
+            let mut outbox = self.outbox.lock().unwrap();
+            if outbox.stop {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            if outbox.push(reply).is_err() {
+                drop(outbox);
+                self.close();
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "the USB/IP client stopped reading"));
+            }
+            outbox.bytes
+        };
+        self.stats.max_outbox_bytes.fetch_max(queued as u64, Ordering::Relaxed);
+        self.queued.notify_one();
+        Ok(())
+    }
+
+    /// Closes the connection: the reader and writer wake, and the completer stops.
+    fn close(&self) {
+        self.outbox.lock().unwrap().stop = true;
+        self.queued.notify_all();
+        let _ = self.shutdown.shutdown(std::net::Shutdown::Both);
+    }
+
+    /// Writes queued replies, in order, until the outbox is stopped and drained, handing each buffer back for
+    /// the completion thread to reuse.
+    fn write_replies(&self, stream: &mut TcpStream, stats: &Stats) {
+        loop {
+            let mut reply = {
+                let mut outbox = self.outbox.lock().unwrap();
+                loop {
+                    if let Some(reply) = outbox.queue.pop_front() {
+                        outbox.bytes -= reply.len();
+                        break reply;
+                    }
+                    if outbox.stop {
+                        return;
+                    }
+                    outbox = self.queued.wait(outbox).unwrap();
+                }
+            };
+            let started = Instant::now();
+            let written = stream.write_all(&reply);
+            stats.wrote(started.elapsed());
+            if written.is_err() {
+                self.close();
+                return;
+            }
+            let mut outbox = self.outbox.lock().unwrap();
+            reply.clear();
+            if outbox.spare.len() < MAX_SPARE_REPLIES {
+                outbox.spare.push(reply);
+            }
+        }
     }
 }
 
@@ -538,11 +648,21 @@ fn serve_imported(
     stats: &Arc<Stats>,
 ) -> io::Result<()> {
     let connection = Arc::new(Connection {
-        writer: Mutex::new(stream.try_clone()?),
+        stats: stats.clone(),
+        outbox: Default::default(),
+        queued: Condvar::new(),
+        shutdown: stream.try_clone()?,
         pending: Default::default(),
         changed: Condvar::new(),
         interrupts_changed: Condvar::new(),
     });
+    let writer = {
+        let mut writer = stream.try_clone()?;
+        let (connection, stats) = (connection.clone(), stats.clone());
+        thread::Builder::new().name("usbip-writer".into()).spawn(move || {
+            connection.write_replies(&mut writer, &stats);
+        })?
+    };
     let completer = {
         let connection = connection.clone();
         let device = device.clone();
@@ -571,6 +691,10 @@ fn serve_imported(
     notifiers.iter().for_each(Notifier::notify);
     let _ = completer.join();
     let _ = interrupter.join();
+    // The reader stopped: close the connection, which wakes the writer out of a blocked write, and let it
+    // drain what was queued before it returns.
+    connection.close();
+    let _ = writer.join();
     let _ = stream.shutdown(std::net::Shutdown::Both);
     result
 }
@@ -641,7 +765,8 @@ fn read_urbs(
                 }
                 let Some(endpoint) = device.iso_endpoint(address).filter(|_| iso_packets > 0) else {
                     log_failure(&format!("transfer to endpoint {address:#04x}, {iso_packets} iso packets"));
-                    connection.send(&ret_submit(seq, EPIPE, 0, start_frame, packets))?;
+                    let reply = ret_submit(seq, EPIPE, 0, start_frame, packets);
+                    connection.send(&reply)?;
                     continue;
                 };
                 let timing =
@@ -768,10 +893,7 @@ fn complete_iso(connection: &Connection, device: &dyn UsbDevice, clock: &dyn Clo
             put_u32(&mut reply, length as u32);
             put_u32(&mut reply, 0);
         }
-        let started = Instant::now();
-        let sent = connection.send(&reply);
-        stats.wrote(started.elapsed());
-        if sent.is_err() {
+        if connection.send(&reply).is_err() {
             return;
         }
         pending = connection.pending.lock().unwrap();
@@ -839,6 +961,19 @@ mod tests {
         let now = 100_000_000_000;
         let t = schedule(&mut next, now, 8, 125_000);
         assert_eq!(t.start_ns, now, "restarted after a pause");
+    }
+
+    #[test]
+    fn a_client_that_stopped_reading_fills_the_outbox() {
+        let mut outbox = Outbox::default();
+        let reply = vec![0u8; 1024];
+        let mut queued = 0;
+        while queued < MAX_QUEUED_REPLIES && outbox.push(&reply).is_ok() {
+            queued += 1;
+        }
+        assert!(outbox.push(&reply).is_err(), "the queue is bounded");
+        assert_eq!(outbox.queue.len(), queued);
+        assert!(outbox.bytes <= MAX_QUEUED_BYTES);
     }
 
     #[test]
