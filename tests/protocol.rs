@@ -155,6 +155,11 @@ fn control_and_isochronous_transfers() {
         assert_eq!(played[0].1.len(), 8 * 12);
         assert_eq!(played[0].1[1], 1 << 8);
     }
+    let stats = server.stats();
+    assert_eq!(stats.playback.transfers, 1, "counted per stream, on completion");
+    assert_eq!(stats.capture.transfers, 0);
+    assert!(stats.writes >= 1, "the reply was counted");
+    assert_eq!(stats.write_1ms, 0);
 
     // 4 microframes of 4-channel capture, data packed in the reply
     let iso: Vec<(u32, u32)> = (0..4).map(|i| (i * 96, 96)).collect();

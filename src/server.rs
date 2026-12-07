@@ -8,10 +8,10 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const VERSION: u16 = 0x0111;
 const OP_REQ_DEVLIST: u16 = 0x8005;
@@ -47,6 +47,7 @@ pub struct Server {
     next_devnum: AtomicU32,
     /// One 1 ms timer-resolution request for this server's lifetime.
     _timer: TimerResolution,
+    stats: Arc<Stats>,
 }
 
 impl Server {
@@ -59,7 +60,8 @@ impl Server {
         // Scheduler wake granularity; released when this server drops, including
         // the early return below when the listener thread cannot start.
         let timer = TimerResolution::begin();
-        let (worker_devices, worker_stop) = (devices.clone(), stop.clone());
+        let stats: Arc<Stats> = Default::default();
+        let (worker_devices, worker_stop, worker_stats) = (devices.clone(), stop.clone(), stats.clone());
         let worker = thread::Builder::new().name("usbip-listener".into()).spawn(move || {
             while !worker_stop.load(Ordering::Acquire) {
                 match listener.accept() {
@@ -67,11 +69,14 @@ impl Server {
                         if worker_stop.load(Ordering::Acquire) {
                             break;
                         }
-                        let (devices, stop, clock) = (worker_devices.clone(), worker_stop.clone(), clock.clone());
+                        let devices = worker_devices.clone();
+                        let stop = worker_stop.clone();
+                        let clock = clock.clone();
+                        let stats = worker_stats.clone();
                         let _ = thread::Builder::new().name("usbip-client".into()).spawn(move || {
                             // The URB reader must wake and submit promptly too.
                             let _audio = AudioThread::enter();
-                            if let Err(error) = serve_client(stream, &devices, &stop, &clock) {
+                            if let Err(error) = serve_client(stream, &devices, &stop, &clock, &stats) {
                                 if !matches!(
                                     error.kind(),
                                     io::ErrorKind::UnexpectedEof
@@ -90,11 +95,18 @@ impl Server {
                 }
             }
         })?;
-        Ok(Self { devices, stop, listener: Some(worker), port, next_devnum: AtomicU32::new(1), _timer: timer })
+        Ok(Self { devices, stop, listener: Some(worker), port, next_devnum: AtomicU32::new(1), _timer: timer, stats })
     }
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// How punctually isochronous transfers completed, and how long replying took, since the server started.
+    ///
+    /// The counters cover every connection of the server's lifetime and only grow: compare two snapshots.
+    pub fn stats(&self) -> StatsSnapshot {
+        self.stats.snapshot()
     }
 
     /// Exports `device` as `busid` (at most 31 bytes, e.g. `1-1`), replacing (and unplugging) a device
@@ -196,7 +208,13 @@ fn op_reply_header(code: u16, status: u32) -> Vec<u8> {
     out
 }
 
-fn serve_client(mut stream: TcpStream, devices: &Devices, stop: &AtomicBool, clock: &Arc<dyn Clock>) -> io::Result<()> {
+fn serve_client(
+    mut stream: TcpStream,
+    devices: &Devices,
+    stop: &AtomicBool,
+    clock: &Arc<dyn Clock>,
+    stats: &Arc<Stats>,
+) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     stream.set_nodelay(true)?;
@@ -232,7 +250,7 @@ fn serve_client(mut stream: TcpStream, devices: &Devices, stop: &AtomicBool, clo
                     let mut out = op_reply_header(0x0003, 0);
                     out.extend_from_slice(&info);
                     stream.write_all(&out)?;
-                    serve_imported(stream, device, &active, stop, clock)
+                    serve_imported(stream, device, &active, stop, clock, stats)
                 }
                 None => stream.write_all(&op_reply_header(0x0003, 1)),
             }
@@ -294,6 +312,136 @@ struct Pending {
     closed: bool,
 }
 
+/// How punctually isochronous transfers completed, and how long replying to Windows took.
+///
+/// The completion thread records these with relaxed atomics only, so observing the transport costs neither an
+/// allocation nor a wait. [`Server::stats`] reads a snapshot; the counters accumulate over the server's
+/// lifetime, across connections.
+#[derive(Default)]
+struct Stats {
+    playback: StreamCounters,
+    capture: StreamCounters,
+    /// replies written to the connection
+    writes: AtomicU64,
+    /// replies whose write took longer than 1 ms: the client is not keeping up
+    write_1ms: AtomicU64,
+    max_write_ns: AtomicU64,
+}
+
+/// The completion counters of one stream.
+#[derive(Default)]
+struct StreamCounters {
+    transfers: AtomicU64,
+    /// completed later than due, by any amount
+    late: AtomicU64,
+    late_250us: AtomicU64,
+    late_1ms: AtomicU64,
+    late_5ms: AtomicU64,
+    max_late_ns: AtomicU64,
+    /// most transfers queued (submitted, not yet completed) when one completed
+    max_queued: AtomicU64,
+}
+
+impl StreamCounters {
+    /// An isochronous transfer completed `late` nanoseconds after it was due, with `queued` transfers still
+    /// waiting to complete.
+    fn completed(&self, late: u64, queued: usize) {
+        self.transfers.fetch_add(1, Ordering::Relaxed);
+        if late > 0 {
+            self.late.fetch_add(1, Ordering::Relaxed);
+        }
+        if late > 250_000 {
+            self.late_250us.fetch_add(1, Ordering::Relaxed);
+        }
+        if late > 1_000_000 {
+            self.late_1ms.fetch_add(1, Ordering::Relaxed);
+        }
+        if late > 5_000_000 {
+            self.late_5ms.fetch_add(1, Ordering::Relaxed);
+        }
+        self.max_late_ns.fetch_max(late, Ordering::Relaxed);
+        self.max_queued.fetch_max(queued as u64, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> StreamStats {
+        StreamStats {
+            transfers: self.transfers.load(Ordering::Relaxed),
+            late: self.late.load(Ordering::Relaxed),
+            late_250us: self.late_250us.load(Ordering::Relaxed),
+            late_1ms: self.late_1ms.load(Ordering::Relaxed),
+            late_5ms: self.late_5ms.load(Ordering::Relaxed),
+            max_late_ns: self.max_late_ns.load(Ordering::Relaxed),
+            max_queued: self.max_queued.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl Stats {
+    /// An isochronous transfer on `address` completed `late` nanoseconds after it was due, with `queued`
+    /// transfers still waiting to complete.
+    fn completed(&self, address: u8, late: u64, queued: usize) {
+        if address & 0x80 == 0 {
+            self.playback.completed(late, queued);
+        } else {
+            self.capture.completed(late, queued);
+        }
+    }
+
+    /// Writing a reply took `elapsed`.
+    fn wrote(&self, elapsed: Duration) {
+        let ns = elapsed.as_nanos() as u64;
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        if ns > 1_000_000 {
+            self.write_1ms.fetch_add(1, Ordering::Relaxed);
+        }
+        self.max_write_ns.fetch_max(ns, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> StatsSnapshot {
+        StatsSnapshot {
+            playback: self.playback.snapshot(),
+            capture: self.capture.snapshot(),
+            writes: self.writes.load(Ordering::Relaxed),
+            write_1ms: self.write_1ms.load(Ordering::Relaxed),
+            max_write_ns: self.max_write_ns.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// A snapshot of one stream's transport counters. Each counter counts up from zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamStats {
+    /// isochronous transfers completed
+    pub transfers: u64,
+    /// transfers completed later than due, by any amount
+    pub late: u64,
+    /// transfers completed more than 250 µs late
+    pub late_250us: u64,
+    /// transfers completed more than 1 ms late
+    pub late_1ms: u64,
+    /// transfers completed more than 5 ms late
+    pub late_5ms: u64,
+    /// the longest a transfer completed after it was due
+    pub max_late_ns: u64,
+    /// the most transfers queued at once when one completed
+    pub max_queued: u64,
+}
+
+/// A snapshot of a [`Server`]'s transport counters: see [`Server::stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatsSnapshot {
+    /// Windows' playback stream (the device's OUT endpoint)
+    pub playback: StreamStats,
+    /// Windows' capture stream (the device's IN endpoint)
+    pub capture: StreamStats,
+    /// replies written to Windows
+    pub writes: u64,
+    /// replies whose write took longer than 1 ms
+    pub write_1ms: u64,
+    /// the longest reply write took
+    pub max_write_ns: u64,
+}
+
 struct Connection {
     writer: Mutex<TcpStream>,
     pending: Mutex<Pending>,
@@ -334,6 +482,7 @@ fn serve_imported(
     active: &AtomicBool,
     stop: &AtomicBool,
     clock: &Arc<dyn Clock>,
+    stats: &Arc<Stats>,
 ) -> io::Result<()> {
     let connection = Arc::new(Connection {
         writer: Mutex::new(stream.try_clone()?),
@@ -342,11 +491,14 @@ fn serve_imported(
         interrupts_changed: Condvar::new(),
     });
     let completer = {
-        let (connection, device, clock) = (connection.clone(), device.clone(), clock.clone());
+        let connection = connection.clone();
+        let device = device.clone();
+        let clock = clock.clone();
+        let stats = stats.clone();
         thread::Builder::new().name("usbip-iso".into()).spawn(move || {
             // The completion thread is the one that must not wake late.
             let _audio = AudioThread::enter();
-            complete_iso(&connection, &*device, &*clock)
+            complete_iso(&connection, &*device, &*clock, &stats)
         })?
     };
     let interrupter = {
@@ -486,7 +638,7 @@ fn log_failure(what: &str) {
 }
 
 /// Completes isochronous transfers at the end of the time they cover.
-fn complete_iso(connection: &Connection, device: &dyn UsbDevice, clock: &dyn Clock) {
+fn complete_iso(connection: &Connection, device: &dyn UsbDevice, clock: &dyn Clock, stats: &Stats) {
     let mut pending = connection.pending.lock().unwrap();
     loop {
         if pending.closed {
@@ -501,11 +653,14 @@ fn complete_iso(connection: &Connection, device: &dyn UsbDevice, clock: &dyn Clo
             pending = connection.changed.wait_timeout(pending, Duration::from_nanos(due - now)).unwrap().0;
             continue;
         }
+        let late = now - due;
         pending.due.pop();
         let Some(urb) = pending.urbs.remove(&seq) else {
             continue; // unlinked
         };
+        let queued = pending.urbs.len();
         drop(pending);
+        stats.completed(urb.address, late, queued);
 
         let mut data = vec![];
         let lengths = if urb.address & 0x80 != 0 {
@@ -524,7 +679,10 @@ fn complete_iso(connection: &Connection, device: &dyn UsbDevice, clock: &dyn Clo
             put_u32(&mut reply, length as u32);
             put_u32(&mut reply, 0);
         }
-        if connection.send(&reply).is_err() {
+        let started = Instant::now();
+        let sent = connection.send(&reply);
+        stats.wrote(started.elapsed());
+        if sent.is_err() {
             return;
         }
         pending = connection.pending.lock().unwrap();
@@ -591,6 +749,53 @@ mod tests {
         let now = 100_000_000_000;
         let t = schedule(&mut next, now, 8, 125_000);
         assert_eq!(t.start_ns, now, "restarted after a pause");
+    }
+
+    #[test]
+    fn stats_count_lateness_in_buckets() {
+        let stats = Stats::default();
+        stats.completed(0x01, 0, 1);
+        stats.completed(0x01, 250_000, 2);
+        stats.completed(0x01, 250_001, 3);
+        stats.completed(0x01, 1_000_001, 4);
+        stats.completed(0x81, 5_000_001, 9);
+        let snapshot = stats.snapshot();
+        assert_eq!(
+            snapshot.playback,
+            StreamStats {
+                transfers: 4,
+                late: 3,
+                late_250us: 2,
+                late_1ms: 1,
+                late_5ms: 0,
+                max_late_ns: 1_000_001,
+                max_queued: 4,
+            }
+        );
+        assert_eq!(
+            snapshot.capture,
+            StreamStats {
+                transfers: 1,
+                late: 1,
+                late_250us: 1,
+                late_1ms: 1,
+                late_5ms: 1,
+                max_late_ns: 5_000_001,
+                max_queued: 9,
+            }
+        );
+    }
+
+    #[test]
+    fn stats_count_slow_replies() {
+        let stats = Stats::default();
+        stats.wrote(Duration::from_micros(400));
+        stats.wrote(Duration::from_millis(1));
+        stats.wrote(Duration::from_millis(12));
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.writes, 3);
+        assert_eq!(snapshot.write_1ms, 1, "exactly 1 ms is not over budget");
+        assert_eq!(snapshot.max_write_ns, 12_000_000);
     }
 
     #[test]
