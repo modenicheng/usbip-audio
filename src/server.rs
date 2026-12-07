@@ -500,7 +500,7 @@ pub struct StatsSnapshot {
 const MAX_QUEUED_REPLIES: usize = 256;
 const MAX_QUEUED_BYTES: usize = 256 * 1024;
 /// Buffers the writer returns for the completion thread to fill, so sending allocates neither.
-const MAX_SPARE_REPLIES: usize = 8;
+const MAX_SPARE_REPLIES: usize = 32;
 
 /// Replies waiting for the writer thread, and the buffers it has written.
 struct Outbox {
